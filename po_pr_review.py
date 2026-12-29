@@ -12,6 +12,7 @@ import html
 import io
 import json
 import os
+import re
 import time
 import urllib.parse
 import urllib.request
@@ -22,12 +23,53 @@ from collections.abc import Callable
 from typing import Any
 from urllib.error import HTTPError
 
+from babel.messages.mofile import write_mo
 from babel.messages.pofile import read_po
 
 COMMENT_MARKER = "<!-- po-translation-review -->"
 POT_COMMENT_MARKER = "<!-- pot-template-review -->"
 MAX_COMMENT_BODY_CHARS = 60_000  # GitHub caps issue comments at 65536 characters
 SIMILARITY_TOLERANCE = 0.02
+# Leave room for language sections in the first comment.
+MAX_MISMATCH_SECTION_CHARS = 20_000
+
+# Only these names count as HTML tags, so a placeholder such as "<step key>" can be
+# translated. The list has the elements of the HTML standard, common obsolete ones
+# and the usual inline SVG and MathML roots.
+HTML_TAG_NAMES = frozenset(
+    """
+    a abbr acronym address area article aside audio b base bdi bdo big blockquote body
+    br button canvas caption center cite code col colgroup data datalist dd del details
+    dfn dialog div dl dt em embed fieldset figcaption figure font footer form frame
+    frameset h1 h2 h3 h4 h5 h6 head header hgroup hr html i iframe img input ins kbd
+    label legend li link main map mark marquee math menu meta meter nav noscript object
+    ol optgroup option output p path picture pre progress q rp rt ruby s samp script
+    search section select slot small source span strike strong style sub summary sup
+    svg table tbody td template textarea tfoot th thead time title tr track tt u ul var
+    video wbr
+    """.split()
+)
+
+# Tokens a translation must keep verbatim: HTML tags, Jinja expressions, Python
+# format placeholders ({}, {0}, {name}, {0:.2f}), URLs and %-style placeholders.
+# Brace placeholders exclude spaces so CSS/JSON code blocks are not treated as tokens.
+# URLs use the ASCII URL characters so trailing CJK text or quotes are not included.
+# A URL needs a host, so a bare scheme such as "https://." in prose is not a token.
+# A tag left open at the end is a token too, since the page's next ">" would close it.
+# Quoted attribute values may contain ">"; a stray quote is matched as a plain character.
+PROTECTED_TOKEN_PATTERN = re.compile(
+    rf"</?(?i:{'|'.join(sorted(HTML_TAG_NAMES))})(?![\w:-])"
+    r"""(?:"[^"]*"|'[^']*'|[^>])*(?:>|$)"""
+    r"|\{\{.*?\}\}"
+    r"|\{\w*(?:[:!][^{}\s]*)?\}"
+    r"|(?i:https?)://[A-Za-z0-9\[][A-Za-z0-9_\-.~:/?#\[\]@!$&*+,;=%()]*"
+    r"|%(?:\(\w+\))?[sd]",
+    re.DOTALL,
+)
+TAG_NAME_PATTERN = re.compile(r"</?([a-zA-Z][\w:-]*)")
+TAG_ATTRIBUTE_PATTERN = re.compile(
+    r"""([\w:-]+)(?:\s*=\s*("[^"]*"|'[^']*'|[^\s>]+))?"""
+)
 
 
 @dataclass(frozen=True)
@@ -200,14 +242,20 @@ def normalize_message(message: Any) -> TranslationEntry:
 
 
 def load_translation_entries(
-    content: str | None,
+    content: str | None, *, strict: bool = False
 ) -> tuple[str | None, dict[tuple[str, str, str], TranslationEntry]]:
-    """Parse `.po` content into normalized entries keyed for translation diffing."""
+    """Parse `.po` content into normalized entries keyed for translation diffing.
+
+    With `strict`, also compile the catalog like `bench build` does, but raise on
+    invalid lines (for example, git conflict markers) instead of skipping them.
+    """
 
     if not content:
         return None, {}
 
-    catalog = read_po(io.StringIO(content))
+    catalog = read_po(io.StringIO(content), abort_invalid=strict)
+    if strict:
+        write_mo(io.BytesIO(), catalog)
     language = str(catalog.locale) if catalog.locale else None
     entries: dict[tuple[str, str, str], TranslationEntry] = {}
 
@@ -409,6 +457,140 @@ def render_msgid(entry: TranslationEntry) -> str:
     return "\n".join(parts)
 
 
+def normalize_protected_token(token: str) -> str:
+    """Normalize formatting that translators may change without changing meaning."""
+
+    if token.startswith("<"):
+        name_match = TAG_NAME_PATTERN.match(token)
+        assert name_match  # PROTECTED_TOKEN_PATTERN only yields tags with a name
+        closing = "/" if token.startswith("</") else ""
+        # Attribute values stay exact; only their order and spacing are normalized.
+        attributes = sorted(
+            f"{name.lower()}={value}" if value else name.lower()
+            for name, value in TAG_ATTRIBUTE_PATTERN.findall(token[name_match.end() :])
+        )
+        return f"<{closing}{' '.join([name_match.group(1).lower(), *attributes])}>"
+
+    if token.startswith("{{"):
+        # Only the padding is normalized; inner whitespace can be part of a string value.
+        return "{{ " + token[2:-2].strip() + " }}"
+
+    if token[:4].lower() == "http":
+        scheme, rest = token.split("://", 1)
+        return f"{scheme.lower()}://{rest}".rstrip(".,;:)")
+
+    return token
+
+
+def protected_tokens(text: str) -> Counter[str]:
+    tokens = Counter(
+        normalize_protected_token(token)
+        for token in PROTECTED_TOKEN_PATTERN.findall(text)
+    )
+    # A lone "{}" formats the same argument as "{0}".
+    if tokens["{}"] == 1 and not tokens["{0}"]:
+        tokens["{0}"] = tokens.pop("{}")
+    return tokens
+
+
+def find_markup_mismatches(
+    language_reports: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Return translation forms whose protected tokens differ from the source msgid.
+
+    A plural form may match either msgid or msgid_plural, because single-form
+    languages and forms such as Russian "21 files" reuse the other source text.
+    """
+
+    mismatches: list[dict[str, Any]] = []
+
+    for report in language_reports:
+        for change in report["changes"]:
+            entry: TranslationEntry = change["after"]
+            msgid_tokens = protected_tokens(entry.msgid)
+            plural_tokens = protected_tokens(entry.msgid_plural or entry.msgid)
+
+            for form, translation in enumerate(entry.translation):
+                if not translation.strip():
+                    continue
+
+                tokens = protected_tokens(translation)
+                if tokens in (msgid_tokens, plural_tokens):
+                    continue
+
+                # Crowdin's in-context pseudo-locale keeps only placeholders; flag only injected markup or URLs.
+                if translation.startswith("crwdns") and not any(
+                    token.startswith(("<", "http")) for token in tokens
+                ):
+                    continue
+
+                expected = msgid_tokens if form == 0 else plural_tokens
+                mismatches.append(
+                    {
+                        "report": report,
+                        "entry": entry,
+                        "form": form,
+                        "translation": translation,
+                        "missing": expected - tokens,
+                        "extra": tokens - expected,
+                    }
+                )
+
+    return mismatches
+
+
+def _build_mismatch_lines(mismatches: list[dict[str, Any]]) -> list[str]:
+    """Render mismatches as a table, truncated with an explicit note if too long."""
+
+    if not mismatches:
+        return []
+
+    lines = [
+        "",
+        "### Markup / URL / Placeholder Mismatches",
+        "",
+        "These translations do not keep the HTML tags, URLs, or placeholders of their source string.",
+        "",
+        "| File | Msgid | Missing | Extra | Translation |",
+        "| --- | --- | --- | --- | --- |",
+    ]
+    section_chars = 0
+
+    for index, mismatch in enumerate(mismatches):
+        report = mismatch["report"]
+        entry = mismatch["entry"]
+        translation = mismatch["translation"]
+        if entry.msgid_plural:
+            translation = f"[{mismatch['form']}] {translation}"
+
+        row = (
+            "| "
+            + " | ".join(
+                [
+                    escape_table_cell(f"{report['language']} ({report['path']})"),
+                    escape_table_cell(render_msgid(entry)),
+                    escape_table_cell(
+                        "\n".join(sorted(mismatch["missing"].elements()))
+                    ),
+                    escape_table_cell("\n".join(sorted(mismatch["extra"].elements()))),
+                    escape_table_cell(translation),
+                ]
+            )
+            + " |"
+        )
+        section_chars += len(row)
+        if section_chars > MAX_MISMATCH_SECTION_CHARS:
+            lines.append("")
+            lines.append(
+                f"... and `{len(mismatches) - index}` more mismatch(es) not shown."
+            )
+            break
+
+        lines.append(row)
+
+    return lines
+
+
 def should_hide_report_from_review(
     report: dict[str, Any], hidden_po_files: set[str]
 ) -> bool:
@@ -495,6 +677,8 @@ def _review_context(
         "metadata_only_reports": metadata_only_reports,
         "similar_groups": similar_groups,
         "parse_errors": parse_errors,
+        # Hidden files are included: an injected link is harmful in any locale.
+        "mismatches": find_markup_mismatches(language_reports),
     }
 
 
@@ -506,6 +690,7 @@ def _build_prefix_lines(ctx: dict[str, Any]) -> list[str]:
     changed_languages_count = ctx["changed_languages_count"]
     parse_errors: list[dict[str, str]] = ctx["parse_errors"]
     similar_groups: list[dict[str, Any]] = ctx["similar_groups"]
+    mismatches: list[dict[str, Any]] = ctx["mismatches"]
 
     lines = [
         COMMENT_MARKER,
@@ -518,9 +703,18 @@ def _build_prefix_lines(ctx: dict[str, Any]) -> list[str]:
         f"- Added or changed translations detected: `{translation_change_count}` across `{changed_languages_count}` file(s)",
     ]
 
-    if parse_errors:
-        lines.append(f"- Files that could not be parsed: `{len(parse_errors)}`")
+    lines.append(_compile_verdict_line(parse_errors, ".po"))
 
+    if mismatches:
+        lines.append(
+            f"- ❌ `{len(mismatches)}` translation(s) do not keep the HTML tags, URLs, or placeholders of their source string."
+        )
+    else:
+        lines.append(
+            "- ✅ All added or changed translations keep the HTML tags, URLs, and placeholders of their source string."
+        )
+
+    lines.extend(_build_mismatch_lines(mismatches))
     lines.extend(["", "### Similar Change-Size Groups", ""])
 
     if similar_groups:
@@ -540,6 +734,12 @@ def _build_prefix_lines(ctx: dict[str, Any]) -> list[str]:
         )
 
     return lines
+
+
+def _compile_verdict_line(parse_errors: list[dict[str, str]], suffix: str) -> str:
+    if parse_errors:
+        return f"- ❌ `{len(parse_errors)}` file(s) could not be parsed or compiled. See _Parse Errors_ below."
+    return f"- ✅ All changed `{suffix}` files compile in strict mode."
 
 
 def _build_report_list_section(
@@ -605,7 +805,7 @@ def _locale_details_summary(
     total_parts: int,
     entry_count: int,
 ) -> str:
-    label = f"`{report['language']}` (`{report['path']}`)"
+    label = f"<code>{html.escape(report['language'])}</code> (<code>{html.escape(report['path'])}</code>)"
     if total_parts == 1:
         return f"{label} — {entry_count} entries"
     return f"{label} (part {part_index} of {total_parts}, {entry_count} entries)"
@@ -622,7 +822,7 @@ def _pot_file_details_summary(
     removed = sum(change["status"] == "removed" for change in changes)
     corrected = sum(change["status"] == "corrected" for change in changes)
     counts = f"{added} added, {removed} removed, {corrected} corrected"
-    label = f"`{report['path']}`"
+    label = f"<code>{html.escape(report['path'])}</code>"
     if total_parts == 1:
         return f"{label} — {counts}"
     return f"{label} (part {part_index} of {total_parts}, {counts})"
@@ -1071,7 +1271,9 @@ def build_file_report(
             repo, _path_with_suffix(head_path, suffix), head_sha
         )
         base_language, base_entries = load_translation_entries(base_content)
-        head_language, head_entries = load_translation_entries(head_content)
+        head_language, head_entries = load_translation_entries(
+            head_content, strict=True
+        )
 
         if suffix == ".po":
             language = head_language or base_language or Path(display_path).stem
@@ -1141,27 +1343,28 @@ def build_pot_comment_bodies(
     """Build one or more .pot review comment bodies under GitHub's size limit."""
 
     reports_with_changes = [report for report in pot_reports if report.get("changes")]
+    # Files that failed to parse have no report, so they are counted separately.
+    file_count = len(pot_reports) + len(parse_errors)
+    status_counts = Counter(report.get("status", "modified") for report in pot_reports)
+    prefix_text = (
+        "\n".join(
+            [
+                POT_COMMENT_MARKER,
+                "Here is a summary of the `.pot` file changes:",
+                "",
+                f"- Changed files: `{file_count}`",
+                f"- Added files: `{status_counts.get('added', 0)}`",
+                f"- Removed files: `{status_counts.get('removed', 0)}`",
+                _compile_verdict_line(parse_errors, ".pot"),
+            ]
+        )
+        + "\n\n"
+    )
+
     if not reports_with_changes and not parse_errors:
         if not pot_reports:
             return []
 
-        status_counts = Counter(
-            report.get("status", "modified") for report in pot_reports
-        )
-        file_count = len(pot_reports)
-        prefix_text = (
-            "\n".join(
-                [
-                    POT_COMMENT_MARKER,
-                    "Here is a summary of the `.pot` file changes:",
-                    "",
-                    f"- Changed files: `{file_count}`",
-                    f"- Added files: `{status_counts.get('added', 0)}`",
-                    f"- Removed files: `{status_counts.get('removed', 0)}`",
-                ]
-            )
-            + "\n\n"
-        )
         suffix_lines = [
             "### Metadata-Only File Changes",
             "",
@@ -1195,7 +1398,6 @@ def build_pot_comment_bodies(
         return [body]
 
     suffix_text = "\n".join(_build_parse_error_lines(parse_errors))
-    prefix_text = f"{POT_COMMENT_MARKER}\n\n"
 
     def render_pot_part(
         *,
@@ -1315,7 +1517,13 @@ def main() -> None:
 
     Path(args.output).write_text(
         json.dumps(
-            {"comments": po_bodies, "pot_comments": pot_bodies}, ensure_ascii=False
+            {
+                "comments": po_bodies,
+                "pot_comments": pot_bodies,
+                "error_count": len(po_parse_errors) + len(pot_parse_errors),
+                "mismatch_count": len(find_markup_mismatches(language_reports)),
+            },
+            ensure_ascii=False,
         ),
         encoding="utf-8",
     )
